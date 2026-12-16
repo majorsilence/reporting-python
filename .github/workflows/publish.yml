@@ -28,12 +28,16 @@ jobs:
       matrix:
         include:
           - platform_tag: manylinux_2_17_x86_64
+            rid: linux-x64
             asset_pattern: '*-majorsilence-reporting-rdlnative-linux-x64.zip'
           - platform_tag: manylinux_2_17_aarch64
+            rid: linux-arm64
             asset_pattern: '*-majorsilence-reporting-rdlnative-linux-arm64.zip'
           - platform_tag: win_amd64
+            rid: win-x64
             asset_pattern: '*-majorsilence-reporting-rdlnative-windows-x64.zip'
-          - platform_tag: macosx_11_0_arm64
+          - platform_tag: macosx_12_0_arm64
+            rid: osx-arm64
             asset_pattern: '*-majorsilence-reporting-rdlnative-osx.zip'
 
     steps:
@@ -79,7 +83,12 @@ jobs:
           echo "--- zip contents ---"
           find /tmp/rdlnative/unpacked -type f
           echo "--- copying ---"
-          find /tmp/rdlnative/unpacked -type f \
+          # Copy only this platform's publish folder. The macOS zip also holds
+          # another architecture and dSYM files with the same names, which
+          # overwrite the real libraries if the tree is flattened.
+          SRC=$(find /tmp/rdlnative/unpacked -type d -path '*/${{ matrix.rid }}/publish' | head -1)
+          [ -n "$SRC" ] || { echo "::error::no ${{ matrix.rid }}/publish folder in the zip"; exit 1; }
+          find "$SRC" -maxdepth 1 -type f \
             -exec cp -v {} src/majorsilence_reporting/native/ \;
           echo "--- native/ after copy ---"
           ls -lh src/majorsilence_reporting/native/
@@ -126,10 +135,57 @@ jobs:
           name: dist-pure
           path: dist/
 
+  # ── Render a report with the macOS wheel before anything is published ──────
+  test-macos-wheel:
+    name: Test macOS wheel
+    needs: build-native-wheels
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-macosx_12_0_arm64
+          path: dist/
+
+      - name: Fetch sample reports
+        env:
+          TAG: ${{ inputs.rdlnative_tag || github.event.release.tag_name }}
+        run: |
+          git clone -q --depth 1 --branch "$TAG" --filter=blob:none --sparse \
+            https://github.com/majorsilence/Reporting.git "$RUNNER_TEMP/Reporting"
+          git -C "$RUNNER_TEMP/Reporting" sparse-checkout set Examples
+
+      - name: Test the installed wheel
+        env:
+          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: '1'
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.whl
+          export REPORTING_REPO_ROOT="$RUNNER_TEMP/Reporting"
+          export RDLNATIVE_LIB=$("$RUNNER_TEMP/venv/bin/python" -c 'import os, majorsilence_reporting as m; print(os.path.join(os.path.dirname(m.__file__), "native", "rdlnative.dylib"))')
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests -v 2>&1 | tee test.log
+          if grep -q -i "skipped" test.log; then echo "::error::tests were skipped"; exit 1; fi
+          # The bundled library must load, and the SQLite report must return rows.
+          "$RUNNER_TEMP/venv/bin/python" - <<'PY'
+          import os
+          from majorsilence_reporting.report_native import load_bundled_library, Report
+          root = os.environ["REPORTING_REPO_ROOT"]
+          rpt = Report(load_bundled_library(), os.path.join(root, "Examples", "SqliteExamples", "SimpleTest1.rdl"))
+          rpt.set_connection_string("Data Source=" + os.path.join(root, "Examples", "northwindEF.db"))
+          text = rpt.export_to_memory("csv").decode("utf-8", errors="replace")
+          print(text[:500])
+          assert len(text.splitlines()) > 5, "report returned no data rows"
+          PY
+
   # ── Publish everything to PyPI ─────────────────────────────────────────────
   publish:
     name: Publish to PyPI
-    needs: [build-native-wheels, build-pure]
+    needs: [build-native-wheels, build-pure, test-macos-wheel]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
